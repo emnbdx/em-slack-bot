@@ -36,9 +36,9 @@ app.action('validate', async({ action, ack, say }) => {
     await cagnotteManager.handleValidate(action)
 });
 
-app.action('invite', async({ action, ack, say }) => {
+app.action('invite', async({ action, body, ack }) => {
     await ack()
-    await cagnotteManager.handleInvite(action)
+    await cagnotteManager.handleInvite(action, body)
 });
 
 app.command("/aperall", async({ command, ack, respond }) => {
