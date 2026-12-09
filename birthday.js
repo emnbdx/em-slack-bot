@@ -11,6 +11,7 @@ class BirthdayManager {
     constructor(client) {
         this.client = client
         this.openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null
+        this.model = process.env.OPENAI_MODEL || 'gpt-6-luna'
         this.dataFile = path.join(__dirname, 'data', 'birthday.csv')
     }
 
@@ -108,30 +109,32 @@ class BirthdayManager {
                 ? `Génère un message d'anniversaire original et sympa pour ${mentions}.`
                 : `Génère un message d'anniversaire original et sympa pour ${birthdaysList.length} personnes : ${mentions}. Le message doit mentionner toutes les personnes.`
 
-            const completion = await this.openai.chat.completions.create({
-                model: "gpt-5-nano",
-                messages: [
-                    {
-                        role: "developer",
-                        content: [ "Tu écris des messages d'anniversaire pour Slack.",
-                                    "Contraintes:",
-                                    "- Une seule phrase courte (max ~25 mots).",
-                                    "- Ton chaleureux, fun, naturel, pas guindé.",
-                                    "- Inclure 1 à 3 emojis adaptés.",
-                                    "- Toujours inclure EXACTEMENT tous les @mentions fournies, sans en inventer ni en oublier.",
-                                    "- Pas de liste à puces, pas de retour ligne, pas de guillemets.",
-                                    "- Varier le style d'un message à l'autre (éviter les clichés type 'joyeux anniv' seuls).",
-                                    "Si plusieurs personnes: le message doit rester une phrase fluide et collective."
-                                ].join("\n")
-                    },
-                    {
-                        role: "user",
-                        content: prompt
-                    }
-                ]
+            const instructions = [
+                "Tu écris des messages d'anniversaire pour Slack.",
+                "Contraintes:",
+                "- Une seule phrase courte (max ~40 mots).",
+                "- Ton chaleureux, fun, naturel, pas guindé.",
+                "- Inclure 1 à 3 emojis adaptés.",
+                "- Toujours inclure EXACTEMENT tous les @mentions fournies, sans en inventer ni en oublier.",
+                "- Pas de liste à puces, pas de retour ligne, pas de guillemets.",
+                "- Aucun marqueur typique d'un texte généré : pas de tiret long (—), pas de point-virgule en cascade, pas de formule creuse type « n'oublie pas que ».",
+                "- Varier le style d'un message à l'autre (éviter les clichés type 'joyeux anniv' seuls).",
+                "Si plusieurs personnes: le message doit rester une phrase fluide et collective."
+            ].join("\n")
+
+            const response = await this.openai.responses.create({
+                model: this.model,
+                instructions,
+                input: prompt,
+                reasoning: { effort: "none" }
             })
 
-            return completion.choices[0].message.content.trim()
+            const text = (response.output_text || '').trim()
+            if (!text) {
+                throw new Error(`Réponse vide du modèle ${this.model}`)
+            }
+
+            return text
         } catch (error) {
             console.error('Erreur lors de la génération du message OpenAI:', error)
             if (birthdaysList.length === 1) {
