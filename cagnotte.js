@@ -243,7 +243,7 @@ class CagnotteManager {
             }
         } catch (error) {
             if (!userId) return
-            const detail = error?.data?.error || error.message
+            const detail = this.slackErrorDetail(error)
             const text = invited
                 ? `❌ Erreur après ${invited} invitations : ${detail}`
                 : `❌ Erreur : ${detail}`
@@ -255,12 +255,17 @@ class CagnotteManager {
         }
     }
 
-    async postError(channelId, userId, error) {
+    slackErrorDetail(error) {
         const detail = error?.data?.error || error.message || 'erreur inconnue'
+        if (!error?.data?.needed) return detail
+        return `${detail} — droit manquant : ${error.data.needed}`
+    }
+
+    async postError(channelId, userId, error) {
         await this.client.chat.postEphemeral({
             channel: channelId,
             user: userId,
-            text: `❌ Erreur : ${detail}`
+            text: `❌ Erreur : ${this.slackErrorDetail(error)}`
         })
     }
 }
