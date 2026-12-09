@@ -1,4 +1,3 @@
-const { WebClient } = require('@slack/web-api')
 const fs = require('fs').promises
 const path = require('path')
 const dayjs = require('dayjs')
@@ -7,88 +6,297 @@ const OpenAI = require('openai')
 
 dayjs.extend(customParseFormat)
 
+const MONTHS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre']
+
+function isLeapYear(year) {
+    return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+}
+
+function envAdminIds() {
+    return (process.env.ADMINS_USER_ID || '').split(',').map(id => id.trim()).filter(Boolean)
+}
+
+function storePath() {
+    const mount = (process.env.CC_FS_BUCKET || '').split(':')[0]
+    if (mount.startsWith('/')) return path.join(mount, 'birthdays.json')
+    return path.join(__dirname, 'data', 'birthdays.json')
+}
+
+function csvPaths() {
+    const paths = [path.join(__dirname, 'data', 'birthday.csv')]
+    const mount = (process.env.CC_FS_BUCKET || '').split(':')[0]
+    if (mount.startsWith('/')) paths.push(path.join(mount, 'birthday.csv'))
+    return paths
+}
+
+function parseCsv(text) {
+    const rows = []
+    let row = []
+    let cell = ''
+    let inQuotes = false
+
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i]
+        if (inQuotes) {
+            if (char === '"') {
+                if (text[i + 1] === '"') {
+                    cell += '"'
+                    i++
+                } else {
+                    inQuotes = false
+                }
+            } else {
+                cell += char
+            }
+        } else if (char === '"') {
+            inQuotes = true
+        } else if (char === ',') {
+            row.push(cell)
+            cell = ''
+        } else if (char === '\n') {
+            row.push(cell)
+            rows.push(row)
+            row = []
+            cell = ''
+        } else if (char !== '\r') {
+            cell += char
+        }
+    }
+
+    if (cell.length || row.length) {
+        row.push(cell)
+        rows.push(row)
+    }
+
+    return rows
+}
+
+const MONTH_INDEX = Object.fromEntries(MONTHS.map((name, index) => [name, index]))
+
+function isoDate(value) {
+    const trimmed = String(value || '').trim()
+    const parsed = dayjs(trimmed, 'DD/MM/YYYY', true)
+    if (parsed.isValid()) return parsed.format('YYYY-MM-DD')
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed) && (dayjs(trimmed, 'YYYY-MM-DD', true).isValid() || /02-29$/.test(trimmed))) return trimmed
+    if (/^29\/02\/\d{4}$/.test(trimmed)) return trimmed.slice(6) + '-02-29'
+    const prose = trimmed.toLowerCase().replace(/^1er\s+/, '1 ')
+    const match = /^(\d{1,2})\s+([a-zéû]+)$/.exec(prose)
+    if (!match || MONTH_INDEX[match[2]] === undefined) return null
+    const day = Number(match[1])
+    const month = MONTH_INDEX[match[2]]
+    if (day < 1 || day > 31) return null
+    return '2000-' + String(month + 1).padStart(2, '0') + '-' + String(day).padStart(2, '0')
+}
+
+function pickerDate(iso) {
+    if (dayjs(iso, 'YYYY-MM-DD', true).isValid()) return iso
+    if (/^\d{4}-02-29$/.test(iso)) return '2000-02-29'
+    return null
+}
+
+function peopleFromCsv(text) {
+    const rows = parseCsv(text).filter(row => row.some(cell => cell.trim()))
+    const people = []
+    const seen = new Set()
+    let skipped = 0
+
+    for (const row of rows.slice(1)) {
+        const userId = (row[0] || '').trim()
+        const name = (row[1] || '').trim()
+        const date = isoDate(row[2] || '')
+        if (!userId || seen.has(userId)) {
+            if (userId || name || (row[2] || '').trim()) skipped++
+            continue
+        }
+        if (!date && (row[2] || '').trim()) skipped++
+        seen.add(userId)
+        people.push({ userId, name: name || userId, date: date || null, updatedBy: null, updatedAt: null })
+    }
+
+    return { people, skipped }
+}
+
+function emptyStore() {
+    return { admins: [], people: [] }
+}
+
+function normalizeStore(raw) {
+    const admins = Array.isArray(raw && raw.admins) ? raw.admins : []
+    const people = []
+    const seen = new Set()
+
+    for (const person of (raw && raw.people) || []) {
+        const userId = person && String(person.userId || '').trim()
+        const date = person && person.date ? isoDate(person.date) : null
+        if (!userId || seen.has(userId)) continue
+        seen.add(userId)
+        people.push({
+            userId,
+            name: person.name || userId,
+            date: date || null,
+            updatedBy: person.updatedBy || null,
+            updatedAt: person.updatedAt || null
+        })
+    }
+
+    return {
+        admins: [...new Set(admins.map(id => String(id).trim()).filter(Boolean))],
+        people
+    }
+}
+
+function isAdmin(userId, store) {
+    return envAdminIds().includes(userId) || (store.admins || []).includes(userId)
+}
+
+function dateParts(stored) {
+    if (!stored) return null
+    if (typeof stored === 'string') {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(stored)
+        if (match) return { year: Number(match[1]), month: Number(match[2]) - 1, day: Number(match[3]) }
+    }
+    const parsed = dayjs(stored)
+    return { year: parsed.year(), month: parsed.month(), day: parsed.date() }
+}
+
+function celebratesOn(stored, today) {
+    const birthday = dateParts(stored)
+    if (!birthday) return false
+    if (birthday.month === today.month() && birthday.day === today.date()) return true
+    return birthday.month === 1 && birthday.day === 29 && today.month() === 1 && today.date() === 28 && !isLeapYear(today.year())
+}
+
+function celebrationParts(stored, year) {
+    const birthday = dateParts(stored)
+    if (!birthday) return null
+    let day = birthday.day
+    if (birthday.month === 1 && day === 29 && !isLeapYear(year)) day = 28
+    return { month: birthday.month, day }
+}
+
+function nextOccurrence(stored, today) {
+    const start = today.startOf('day')
+    const thisYear = celebrationParts(stored, start.year())
+    if (!thisYear) return start.add(100, 'year')
+    let next = dayjs(new Date(start.year(), thisYear.month, thisYear.day)).startOf('day')
+    if (next.isBefore(start)) {
+        const following = celebrationParts(stored, start.year() + 1)
+        next = dayjs(new Date(start.year() + 1, following.month, following.day)).startOf('day')
+    }
+    return next
+}
+
+function formatDay(stored) {
+    const birthday = dateParts(stored)
+    if (!birthday) return 'date inconnue'
+    const label = birthday.day + ' ' + MONTHS[birthday.month]
+    if (birthday.month === 1 && birthday.day === 29) return label + ' (fêté le 28)'
+    return label
+}
+
+function plain(text) {
+    return { type: 'plain_text', text, emoji: true }
+}
+
+function section(text) {
+    return { type: 'section', text: { type: 'mrkdwn', text } }
+}
+
+function chunkLines(lines) {
+    const blocks = []
+    let buffer = []
+    let length = 0
+
+    for (const line of lines) {
+        if (buffer.length && length + line.length + 1 > 2800) {
+            blocks.push(section(buffer.join('\n')))
+            buffer = []
+            length = 0
+        }
+        buffer.push(line)
+        length += line.length + 1
+    }
+
+    if (buffer.length) blocks.push(section(buffer.join('\n')))
+    return blocks
+}
+
+function button(text, actionId) {
+    return { type: 'button', text: plain(text), action_id: actionId }
+}
+
 class BirthdayManager {
     constructor(client) {
         this.client = client
         this.openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null
         this.model = process.env.OPENAI_MODEL || 'gpt-6-luna'
-        this.dataFile = path.join(__dirname, 'data', 'birthday.csv')
+        this.writeChain = Promise.resolve()
     }
 
-    parseCSVLine(line) {
-        const columns = []
-        let current = ''
-        let inQuotes = false
-
-        for (let i = 0; i < line.length; i++) {
-            const char = line[i]
-            
-            if (char === '"') {
-                inQuotes = !inQuotes
-            } else if (char === ',' && !inQuotes) {
-                columns.push(current)
-                current = ''
-            } else {
-                current += char
-            }
-        }
-        columns.push(current)
-
-        return columns.map(col => col.replace(/^"|"$/g, ''))
-    }
-
-    parseCSV(csvData) {
-        const lines = csvData.split('\n').filter(line => line.trim())
-        const birthdays = []
-
-        for (let i = 1; i < lines.length; i++) {
-            const line = lines[i]
-            const columns = this.parseCSVLine(line)
-            
-            if (columns.length >= 3) {
-                const id = columns[0].trim()
-                const nom = columns[1].trim()
-                const dateStr = columns[2].trim()
-                
-                if (id && nom && dateStr) {
-                    try {
-                        var date = dayjs(dateStr, 'DD/MM/YYYY', true)
-                        date = date.isValid() ? date.toDate() : null
-
-                        if (date) {
-                            birthdays.push({ id, nom, date })
-                        }
-                    } catch (e) {
-                        console.error(`Erreur parsing date pour ${nom}: ${dateStr}`, e)
-                    }
-                }
+    async loadStore() {
+        const file = storePath()
+        try {
+            const raw = await fs.readFile(file, 'utf8')
+            return normalizeStore(JSON.parse(raw))
+        } catch (error) {
+            if (error.code !== 'ENOENT') {
+                console.error('Anniversaires illisibles:', error.message)
+                const broken = emptyStore()
+                broken.broken = true
+                return broken
             }
         }
 
-        return birthdays
+        for (const csvFile of csvPaths()) {
+            try {
+                const text = await fs.readFile(csvFile, 'utf8')
+                const imported = peopleFromCsv(text)
+                const store = { admins: [], people: imported.people }
+                if (imported.skipped) console.log(imported.skipped + ' date(s) illisible(s), personne conservée sans date')
+                await this.saveStore(store)
+                console.log(store.people.length + ' anniversaire(s) importé(s) depuis ' + csvFile)
+                return store
+            } catch (error) {
+                if (error.code !== 'ENOENT') console.error('Erreur de lecture ' + csvFile + ':', error.message)
+            }
+        }
+
+        return emptyStore()
+    }
+
+    async saveStore(store) {
+        if (store.broken) throw new Error('Fichier des anniversaires illisible')
+        const file = storePath()
+        const next = normalizeStore(store)
+        await fs.mkdir(path.dirname(file), { recursive: true })
+        const tmp = file + '.tmp'
+        await fs.writeFile(tmp, JSON.stringify(next, null, 2))
+        await fs.rename(tmp, file)
+        return next
+    }
+
+    async updateStore(mutator) {
+        const run = this.writeChain.then(async () => {
+            const store = await this.loadStore()
+            if (store.broken) throw new Error('Fichier des anniversaires illisible')
+            const next = await mutator(store)
+            return this.saveStore(next)
+        })
+        this.writeChain = run.then(() => {}, () => {})
+        return run
     }
 
     async loadBirthdays() {
-        try {
-            const csvData = await fs.readFile(this.dataFile, 'utf8')
-            return this.parseCSV(csvData)
-        } catch (error) {
-            if (error.code === 'ENOENT') {
-                console.error(`Fichier ${this.dataFile} non trouvé`)
-                return []
-            }
-            console.error('Erreur lors du chargement des anniversaires:', error)
-            return []
-        }
+        const store = await this.loadStore()
+        return store.people.filter(person => person.date).map(person => ({
+            id: person.userId,
+            nom: person.name || person.userId,
+            date: dayjs(person.date).toDate()
+        }))
     }
 
-    getTodayBirthdays(birthdays) {
-        const today = dayjs()
-
-        return birthdays.filter(birthday => {
-            const birthdayDate = dayjs(birthday.date)
-            return birthdayDate.month() === today.month() && birthdayDate.date() === today.date()
-        })
+    getTodayBirthdays(birthdays, today = dayjs()) {
+        return birthdays.filter(birthday => celebratesOn(birthday.date, today))
     }
 
     async generateBirthdayMessage(birthdays) {
@@ -173,7 +381,344 @@ class BirthdayManager {
             console.error('Erreur lors de la vérification des anniversaires:', error)
         }
     }
+
+    async homePayload(userId, today = dayjs()) {
+        const store = await this.loadStore()
+        const lines = [...store.people]
+            .sort((a, b) => nextOccurrence(a.date, today).valueOf() - nextOccurrence(b.date, today).valueOf() || a.userId.localeCompare(b.userId))
+            .map(person => '• ' + formatDay(person.date) + ' : <@' + person.userId + '>')
+
+        const blocks = [section(lines.length ? '*' + lines.length + ' anniversaire' + (lines.length > 1 ? 's' : '') + '*' : '*Anniversaires*')]
+        if (store.broken) blocks.push(section('Le fichier des anniversaires est illisible.'))
+        else if (lines.length) blocks.push(...chunkLines(lines))
+        else blocks.push(section('Aucun anniversaire enregistré.'))
+
+        if (isAdmin(userId, store)) {
+            blocks.push({
+                type: 'actions',
+                elements: [
+                    { ...button('Ajouter', 'anniv_add'), style: 'primary' },
+                    button('Modifier', 'anniv_edit'),
+                    button('Supprimer', 'anniv_delete'),
+                    button('Admins', 'anniv_admins')
+                ]
+            })
+        } else {
+            blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: 'Liste en lecture seule.' }] })
+        }
+
+        return { response_type: 'ephemeral', text: 'Anniversaires', blocks }
+    }
+
+    async handleAction(actionId, body, client) {
+        const userId = body.user.id
+        const store = await this.loadStore()
+        if (!isAdmin(userId, store)) {
+            if (body.channel && body.user) {
+                await client.chat.postEphemeral({
+                    channel: body.channel.id,
+                    user: body.user.id,
+                    text: 'Réservé aux admins.'
+                })
+            }
+            return
+        }
+
+        if (actionId === 'anniv_edit_user') {
+            await this.prefillEditDate(body, client, store)
+            return
+        }
+
+        const responseUrl = body.response_url || ''
+        const view = actionId === 'anniv_admins'
+            ? await this.adminsView(store, responseUrl)
+            : this.formView(actionId, responseUrl)
+        await client.views.open({ trigger_id: body.trigger_id, view })
+    }
+
+    formView(actionId, responseUrl, selectedUser, selectedDate) {
+        const titles = { anniv_add: 'Ajouter', anniv_edit: 'Modifier', anniv_delete: 'Supprimer' }
+        const submits = { anniv_add: 'Enregistrer', anniv_edit: 'Enregistrer', anniv_delete: 'Supprimer' }
+        const userElement = {
+            type: 'users_select',
+            action_id: actionId === 'anniv_edit' ? 'anniv_edit_user' : 'user',
+            placeholder: plain('Choisir quelqu’un')
+        }
+        if (selectedUser) userElement.initial_user = selectedUser
+
+        const blocks = [{
+            type: 'input',
+            block_id: 'user',
+            label: plain('Personne'),
+            element: userElement
+        }]
+        if (actionId === 'anniv_edit') blocks[0].dispatch_action = true
+
+        if (actionId !== 'anniv_delete') {
+            const dateElement = { type: 'datepicker', action_id: 'date', placeholder: plain('Choisir une date') }
+            if (selectedDate) dateElement.initial_date = selectedDate
+            blocks.push({
+                type: 'input',
+                block_id: 'date',
+                label: plain('Date de naissance'),
+                element: dateElement
+            })
+        } else {
+            blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: 'La personne sera retirée de la liste.' }] })
+        }
+
+        return {
+            type: 'modal',
+            callback_id: actionId,
+            private_metadata: JSON.stringify({ response_url: responseUrl }),
+            title: plain(titles[actionId]),
+            submit: plain(submits[actionId]),
+            close: plain('Annuler'),
+            blocks
+        }
+    }
+
+    async adminsView(store, responseUrl) {
+        const permanent = envAdminIds()
+        const extras = store.admins.filter(id => !permanent.includes(id))
+        const blocks = []
+
+        blocks.push(section(permanent.length
+            ? '*Permanents*\n' + permanent.map(id => '• <@' + id + '>').join('\n') + '\n_Définis dans ADMINS_USER_ID, non retirables ici._'
+            : '*Permanents*\nAucun. Renseigne ADMINS_USER_ID pour en garder au moins un.'))
+
+        if (extras.length) {
+            const options = []
+            for (const id of extras) options.push({ text: plain(await this.labelFor(id)), value: id })
+            blocks.push(section('*Ajoutés depuis Slack*\n' + extras.map(id => '• <@' + id + '>').join('\n')))
+            blocks.push({
+                type: 'input',
+                block_id: 'remove_admin',
+                optional: true,
+                label: plain('Retirer'),
+                element: {
+                    type: 'static_select',
+                    action_id: 'remove_admin',
+                    placeholder: plain('Choisir un admin'),
+                    options
+                }
+            })
+        } else {
+            blocks.push(section('*Ajoutés depuis Slack*\nAucun.'))
+        }
+
+        blocks.push({
+            type: 'input',
+            block_id: 'add_admin',
+            optional: true,
+            label: plain('Ajouter'),
+            element: { type: 'users_select', action_id: 'add_admin', placeholder: plain('Choisir quelqu’un') }
+        })
+
+        return {
+            type: 'modal',
+            callback_id: 'anniv_admins',
+            private_metadata: JSON.stringify({ response_url: responseUrl }),
+            title: plain('Admins'),
+            submit: plain('Enregistrer'),
+            close: plain('Annuler'),
+            blocks
+        }
+    }
+
+    async labelFor(userId) {
+        if (!this.client) return userId
+        try {
+            const info = await this.client.users.info({ user: userId })
+            const name = info.user.profile.real_name || info.user.real_name || info.user.name
+            return (name || userId).slice(0, 75)
+        } catch (error) {
+            return userId
+        }
+    }
+
+    async prefillEditDate(body, client, store) {
+        const selected = body.actions && body.actions[0] && body.actions[0].selected_user
+        const metadata = body.view && body.view.private_metadata
+        const responseUrl = metadata ? (JSON.parse(metadata).response_url || '') : ''
+        const person = store.people.find(item => item.userId === selected)
+        const view = this.formView('anniv_edit', responseUrl, selected, person ? pickerDate(person.date) : undefined)
+        await client.views.update({ view_id: body.view.id, hash: body.view.hash, view })
+    }
+
+    async handleView({ ack, view, body }) {
+        const userId = body.user.id
+        let store = await this.loadStore()
+        if (!isAdmin(userId, store)) {
+            await ack()
+            return
+        }
+
+        const values = view.state.values
+        let errors = null
+
+        try {
+            if (view.callback_id === 'anniv_add') {
+                errors = await this.addPerson(userId, selectedUser(values), selectedDate(values))
+            } else if (view.callback_id === 'anniv_edit') {
+                errors = await this.editPerson(userId, selectedUser(values), selectedDate(values))
+            } else if (view.callback_id === 'anniv_delete') {
+                errors = await this.deletePerson(userId, selectedUser(values))
+            } else if (view.callback_id === 'anniv_admins') {
+                errors = await this.changeAdmins(userId, values)
+            }
+        } catch (error) {
+            console.error('Erreur formulaire anniversaire:', error)
+            errors = { user: 'Enregistrement impossible.' }
+        }
+
+        if (errors) {
+            await ack({ response_action: 'errors', errors })
+            return
+        }
+
+        await ack()
+        const metadata = view.private_metadata ? JSON.parse(view.private_metadata) : {}
+        if (metadata.response_url) {
+            try {
+                const payload = await this.homePayload(userId)
+                await fetch(metadata.response_url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ replace_original: true, text: payload.text, blocks: payload.blocks })
+                })
+            } catch (error) {
+                console.error('Liste des anniversaires non rafraîchie:', error.message)
+            }
+        }
+    }
+
+    async addPerson(actorId, userId, date) {
+        if (!userId) return { user: 'Choisis une personne.' }
+        if (!date) return { date: 'Choisis une date.' }
+        const name = await this.labelFor(userId)
+        try {
+            await this.updateStore(store => {
+                if (!isAdmin(actorId, store)) throw new Error('admin')
+                if (store.people.some(person => person.userId === userId)) {
+                    const error = new Error('duplicate')
+                    error.field = 'user'
+                    throw error
+                }
+                store.people.push({ userId, name, date, updatedBy: actorId, updatedAt: new Date().toISOString() })
+                return store
+            })
+        } catch (error) {
+            if (error.field) return { user: 'Déjà enregistré. Utilise Modifier.' }
+            if (error.message === 'admin') return { user: 'Réservé aux admins.' }
+            throw error
+        }
+        return null
+    }
+
+    async editPerson(actorId, userId, date) {
+        if (!userId) return { user: 'Choisis une personne.' }
+        if (!date) return { date: 'Choisis une date.' }
+        try {
+            await this.updateStore(store => {
+                if (!isAdmin(actorId, store)) throw new Error('admin')
+                const person = store.people.find(item => item.userId === userId)
+                if (!person) {
+                    const error = new Error('missing')
+                    error.field = 'user'
+                    throw error
+                }
+                person.date = date
+                person.updatedBy = actorId
+                person.updatedAt = new Date().toISOString()
+                return store
+            })
+        } catch (error) {
+            if (error.field) return { user: 'Cette personne n’est pas dans la liste.' }
+            if (error.message === 'admin') return { user: 'Réservé aux admins.' }
+            throw error
+        }
+        return null
+    }
+
+    async deletePerson(actorId, userId) {
+        if (!userId) return { user: 'Choisis une personne.' }
+        try {
+            await this.updateStore(store => {
+                if (!isAdmin(actorId, store)) throw new Error('admin')
+                if (!store.people.some(person => person.userId === userId)) {
+                    const error = new Error('missing')
+                    error.field = 'user'
+                    throw error
+                }
+                store.people = store.people.filter(person => person.userId !== userId)
+                return store
+            })
+        } catch (error) {
+            if (error.field) return { user: 'Cette personne n’est pas dans la liste.' }
+            if (error.message === 'admin') return { user: 'Réservé aux admins.' }
+            throw error
+        }
+        return null
+    }
+
+    async changeAdmins(actorId, values) {
+        const add = values.add_admin && values.add_admin.add_admin && values.add_admin.add_admin.selected_user
+        const remove = values.remove_admin && values.remove_admin.remove_admin && values.remove_admin.remove_admin.selected_option && values.remove_admin.remove_admin.selected_option.value
+        if (!add && !remove) return { add_admin: 'Choisis quelqu’un à ajouter ou à retirer.' }
+
+        try {
+            await this.updateStore(store => {
+                if (!isAdmin(actorId, store)) throw new Error('admin')
+                if (add) {
+                    if (envAdminIds().includes(add) || store.admins.includes(add)) {
+                        const error = new Error('exists')
+                        error.field = 'add_admin'
+                        throw error
+                    }
+                    store.admins.push(add)
+                }
+                if (remove) {
+                    if (envAdminIds().includes(remove)) {
+                        const error = new Error('permanent')
+                        error.field = 'remove_admin'
+                        throw error
+                    }
+                    const remaining = envAdminIds().length + store.admins.filter(id => id !== remove).length
+                    if (remaining < 1) {
+                        const error = new Error('last')
+                        error.field = 'remove_admin'
+                        throw error
+                    }
+                    store.admins = store.admins.filter(id => id !== remove)
+                }
+                return store
+            })
+        } catch (error) {
+            if (error.field === 'add_admin') return { add_admin: 'Déjà admin.' }
+            if (error.message === 'permanent') return { remove_admin: 'Cet admin est défini dans ADMINS_USER_ID.' }
+            if (error.message === 'last') return { remove_admin: 'Il doit rester au moins un admin.' }
+            if (error.message === 'admin') return { add_admin: 'Réservé aux admins.' }
+            throw error
+        }
+        return null
+    }
 }
 
-module.exports = BirthdayManager
+function selectedUser(values) {
+    return values.user && values.user.user && values.user.user.selected_user
+        || values.user && values.user.anniv_edit_user && values.user.anniv_edit_user.selected_user
+        || null
+}
 
+function selectedDate(values) {
+    const raw = values.date && values.date.date && values.date.date.selected_date
+    return raw && isoDate(raw)
+}
+
+BirthdayManager.celebratesOn = celebratesOn
+BirthdayManager.nextOccurrence = nextOccurrence
+BirthdayManager.peopleFromCsv = peopleFromCsv
+BirthdayManager.isAdmin = isAdmin
+
+module.exports = BirthdayManager

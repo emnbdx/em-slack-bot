@@ -52,6 +52,34 @@ app.command("/aperall", async({ command, ack, respond }) => {
     }
 });
 
+app.command("/anniv", async ({ command, ack, respond }) => {
+    await ack()
+
+    try {
+        const payload = await birthdayManager.homePayload(command.user_id)
+        await respond(payload)
+    } catch (e) {
+        await respond({ text: `❌ Erreur : ${e.message}`, response_type: 'ephemeral' })
+    }
+});
+
+for (const actionId of ["anniv_add", "anniv_edit", "anniv_delete", "anniv_admins", "anniv_edit_user"]) {
+    app.action(actionId, async ({ body, ack, client }) => {
+        await ack()
+        try {
+            await birthdayManager.handleAction(actionId, body, client)
+        } catch (e) {
+            console.error("Erreur action anniversaire:", e)
+        }
+    })
+}
+
+for (const callbackId of ["anniv_add", "anniv_edit", "anniv_delete", "anniv_admins"]) {
+    app.view(callbackId, async (ctx) => {
+        await birthdayManager.handleView(ctx)
+    })
+}
+
 (async() => {
     const port = process.env.PORT || 3000
     await app.start(port)

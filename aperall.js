@@ -48,7 +48,8 @@ class AperallManager {
     async handleAperallCommand(command) {
         const args = command.text ? command.text.split(' ') : []
 
-        if (args[0] === 'reset' && command.user_id === process.env.APERALL_ADMIN_USER_ID) {
+        const admins = (process.env.ADMINS_USER_ID || '').split(',').map(id => id.trim()).filter(Boolean)
+        if (args[0] === 'reset' && admins.includes(command.user_id)) {
             return await this.resetData()
         }
 
