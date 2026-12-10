@@ -3,6 +3,7 @@ const path = require('path')
 const dayjs = require('dayjs')
 const customParseFormat = require('dayjs/plugin/customParseFormat')
 const OpenAI = require('openai')
+const { toFile } = require('openai')
 
 dayjs.extend(customParseFormat)
 
@@ -125,13 +126,15 @@ function normalizeStore(raw) {
         const date = person && person.date ? isoDate(person.date) : null
         if (!userId || seen.has(userId)) continue
         seen.add(userId)
-        people.push({
+        const next = {
             userId,
             name: person.name || userId,
             date: date || null,
             updatedBy: person.updatedBy || null,
             updatedAt: person.updatedAt || null
-        })
+        }
+        if (person.partyPhoto) next.partyPhoto = true
+        people.push(next)
     }
 
     return {
@@ -275,6 +278,10 @@ class BirthdayManager {
         this.client = client
         this.openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null
         this.model = process.env.OPENAI_MODEL || 'gpt-6-luna'
+        this.imageModel = process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2.6-flare'
+        this.imageQuality = ['low', 'medium', 'high', 'xhigh', 'max', 'auto'].includes(process.env.OPENAI_IMAGE_QUALITY)
+            ? process.env.OPENAI_IMAGE_QUALITY
+            : 'low'
         this.writeChain = Promise.resolve()
     }
 
@@ -335,7 +342,8 @@ class BirthdayManager {
         return store.people.filter(person => person.date).map(person => ({
             id: person.userId,
             nom: person.name || person.userId,
-            date: dayjs(person.date).toDate()
+            date: dayjs(person.date).toDate(),
+            partyPhoto: Boolean(person.partyPhoto)
         }))
     }
 
@@ -397,6 +405,69 @@ class BirthdayManager {
         }
     }
 
+    async postBirthdayPortrait(channelId, threadTs, birthday) {
+        try {
+            const image = await this.birthdayPortrait(birthday.id)
+            const upload = {
+                channel_id: channelId,
+                file: image,
+                filename: 'anniversaire.png',
+                title: 'Anniversaire',
+                alt_txt: ('Photo d’anniversaire de ' + (birthday.nom || birthday.id)).slice(0, 1000),
+                initial_comment: `🎂 <@${birthday.id}>`
+            }
+            if (threadTs) upload.thread_ts = threadTs
+            await this.client.files.uploadV2(upload)
+            console.log('Photo d’anniversaire postée pour ' + birthday.id)
+        } catch (error) {
+            console.error('Photo d’anniversaire impossible pour ' + birthday.id + ':', error.message)
+        }
+    }
+
+    async birthdayPortrait(userId) {
+        if (!this.openai) throw new Error('OPENAI_API_KEY manquante')
+        const photo = await this.profileImage(userId)
+        const response = await this.openai.images.edit({
+            model: this.imageModel,
+            quality: this.imageQuality,
+            image: await toFile(photo.buffer, photo.filename, { type: photo.type }),
+            size: '1024x1024',
+            output_format: 'png',
+            prompt: [
+                'Edit this photo into a birthday portrait of the same person.',
+                'Keep the same face, age, identity, hairstyle, and expression. Do not replace them with someone else.',
+                'Add a colorful pointed party hat, paper streamers, and confetti around them.',
+                'Keep it a photograph, festive and warm.',
+                'Do not add text, logos, watermarks, or extra people.'
+            ].join(' ')
+        }, { timeout: 120000 })
+        const encoded = response.data && response.data[0] && response.data[0].b64_json
+        if (!encoded) throw new Error('image vide')
+        return Buffer.from(encoded, 'base64')
+    }
+
+    async profileImage(userId) {
+        const info = await this.client.users.info({ user: userId })
+        const profile = (info.user && info.user.profile) || {}
+        const url = profile.image_512 || profile.image_192
+        if (!url) throw new Error('pas de photo')
+        let response = await fetch(url, { signal: AbortSignal.timeout(15000) })
+        if ((response.status === 401 || response.status === 403) && this.client.token) {
+            response = await fetch(url, {
+                headers: { Authorization: 'Bearer ' + this.client.token },
+                signal: AbortSignal.timeout(15000)
+            })
+        }
+        if (!response.ok) throw new Error('photo HTTP ' + response.status)
+        const buffer = Buffer.from(await response.arrayBuffer())
+        if (!buffer.length || buffer.length > 8 * 1024 * 1024) throw new Error('photo inutilisable')
+        const type = (response.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase()
+        const known = { 'image/png': 'png', 'image/webp': 'webp', 'image/jpeg': 'jpg', 'image/jpg': 'jpg' }
+        const ext = known[type]
+        if (!ext) throw new Error('format de photo non supporté')
+        return { buffer, type: ext === 'jpg' ? 'image/jpeg' : type, filename: 'profil.' + ext }
+    }
+
     async checkAndSendBirthdays() {
         try {
             const channelId = process.env.SLACK_BIRTHDAY_CHAN
@@ -419,12 +490,15 @@ class BirthdayManager {
 
             const message = await this.generateBirthdayMessage(activeBirthdays)
 
-            await this.client.chat.postMessage({
+            const posted = await this.client.chat.postMessage({
                 channel: channelId,
                 text: message
             })
 
             console.log(`Anniversaires envoyés pour ${activeBirthdays.length} personne(s)`)
+            for (const birthday of activeBirthdays.filter(item => item.partyPhoto)) {
+                await this.postBirthdayPortrait(channelId, posted && posted.ts, birthday)
+            }
         } catch (error) {
             console.error('Erreur lors de la vérification des anniversaires:', error)
         }
@@ -435,7 +509,7 @@ class BirthdayManager {
         const members = await this.members()
         const lines = [...store.people]
             .sort((a, b) => nextOccurrence(a.date, today).valueOf() - nextOccurrence(b.date, today).valueOf() || a.userId.localeCompare(b.userId))
-            .map(person => '• ' + formatDay(person.date) + ' : ' + (isInactive(person.userId, members) ? (person.name || person.userId) + ' (désactivé)' : '<@' + person.userId + '>'))
+            .map(person => '• ' + formatDay(person.date) + ' : ' + (isInactive(person.userId, members) ? (person.name || person.userId) + ' (désactivé)' : '<@' + person.userId + '>') + (person.partyPhoto ? ' · photo' : ''))
 
         const blocks = [section(lines.length ? '*' + lines.length + ' anniversaire' + (lines.length > 1 ? 's' : '') + '*' : '*Anniversaires*')]
         if (store.broken) blocks.push(section('Le fichier des anniversaires est illisible.'))
@@ -496,7 +570,7 @@ class BirthdayManager {
         await client.views.open({ trigger_id: body.trigger_id, view })
     }
 
-    formView(actionId, responseUrl, store, members, selectedUserId, selectedDate, query) {
+    formView(actionId, responseUrl, store, members, selectedUserId, selectedDate, query, partyPhoto) {
         const titles = { anniv_add: 'Ajouter', anniv_edit: 'Modifier', anniv_delete: 'Supprimer' }
         const submits = { anniv_add: 'Enregistrer', anniv_edit: 'Enregistrer', anniv_delete: 'Supprimer' }
         let userElement
@@ -550,6 +624,24 @@ class BirthdayManager {
         if (actionId === 'anniv_edit') blocks[blocks.length - 1].dispatch_action = true
 
         if (actionId !== 'anniv_delete') {
+            const choice = {
+                text: plain('Activer'),
+                description: { type: 'mrkdwn', text: 'Chapeau pointu et cotillons, postés le jour J' },
+                value: 'on'
+            }
+            const photo = {
+                type: 'checkboxes',
+                action_id: 'party_photo',
+                options: [choice]
+            }
+            if (partyPhoto) photo.initial_options = [choice]
+            blocks.push({
+                type: 'input',
+                block_id: 'party_photo',
+                optional: true,
+                label: plain('Photo d’anniversaire'),
+                element: photo
+            })
             const dateElement = { type: 'datepicker', action_id: 'date', placeholder: plain('Choisir une date') }
             if (selectedDate) dateElement.initial_date = selectedDate
             blocks.push({
@@ -651,7 +743,8 @@ class BirthdayManager {
             this.memberCache || new Map(),
             selectedUser(values),
             selectedDate(values),
-            query
+            query,
+            selectedPartyPhoto(values)
         )
         await client.views.update({ view_id: body.view.id, hash: body.view.hash, view })
     }
@@ -664,7 +757,7 @@ class BirthdayManager {
         const values = (body.view && body.view.state && body.view.state.values) || {}
         const query = (values.filter && values.filter.anniv_person_filter && values.filter.anniv_person_filter.value) || ''
         const person = store.people.find(item => item.userId === selected)
-        const view = this.formView('anniv_edit', responseUrl, store, this.memberCache || new Map(), selected, person ? pickerDate(person.date) : undefined, query)
+        const view = this.formView('anniv_edit', responseUrl, store, this.memberCache || new Map(), selected, person ? pickerDate(person.date) : undefined, query, Boolean(person && person.partyPhoto))
         await client.views.update({ view_id: body.view.id, hash: body.view.hash, view })
     }
 
@@ -762,9 +855,9 @@ class BirthdayManager {
 
         try {
             if (view.callback_id === 'anniv_add') {
-                errors = await this.addPerson(userId, selectedUser(values), selectedDate(values))
+                errors = await this.addPerson(userId, selectedUser(values), selectedDate(values), selectedPartyPhoto(values))
             } else if (view.callback_id === 'anniv_edit') {
-                errors = await this.editPerson(userId, selectedUser(values), selectedDate(values))
+                errors = await this.editPerson(userId, selectedUser(values), selectedDate(values), selectedPartyPhoto(values))
             } else if (view.callback_id === 'anniv_delete') {
                 errors = await this.deletePerson(userId, selectedUser(values))
             } else if (view.callback_id === 'anniv_admins') {
@@ -796,7 +889,7 @@ class BirthdayManager {
         }
     }
 
-    async addPerson(actorId, userId, date) {
+    async addPerson(actorId, userId, date, partyPhoto) {
         if (!userId) return { user: 'Choisis une personne.' }
         if (!date) return { date: 'Choisis une date.' }
         const name = await this.labelFor(userId)
@@ -808,7 +901,9 @@ class BirthdayManager {
                     error.field = 'user'
                     throw error
                 }
-                store.people.push({ userId, name, date, updatedBy: actorId, updatedAt: new Date().toISOString() })
+                const person = { userId, name, date, updatedBy: actorId, updatedAt: new Date().toISOString() }
+                if (partyPhoto) person.partyPhoto = true
+                store.people.push(person)
                 return store
             })
         } catch (error) {
@@ -819,7 +914,7 @@ class BirthdayManager {
         return null
     }
 
-    async editPerson(actorId, userId, date) {
+    async editPerson(actorId, userId, date, partyPhoto) {
         if (!userId) return { user: 'Choisis une personne.' }
         if (!date) return { date: 'Choisis une date.' }
         try {
@@ -834,6 +929,8 @@ class BirthdayManager {
                 person.date = date
                 person.updatedBy = actorId
                 person.updatedAt = new Date().toISOString()
+                if (partyPhoto) person.partyPhoto = true
+                else delete person.partyPhoto
                 return store
             })
         } catch (error) {
@@ -919,6 +1016,11 @@ function selectedUser(values) {
     const block = values.user || {}
     const userId = selectedFrom(block.user) || selectedFrom(block.anniv_edit_user) || selectedFrom(block.anniv_delete_user)
     return userId && userId !== '_' ? userId : null
+}
+
+function selectedPartyPhoto(values) {
+    const selected = values.party_photo && values.party_photo.party_photo && values.party_photo.party_photo.selected_options
+    return Array.isArray(selected) && selected.some(option => option.value === 'on')
 }
 
 function selectedDate(values) {
