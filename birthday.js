@@ -144,6 +144,33 @@ function isAdmin(userId, store) {
     return envAdminIds().includes(userId) || (store.admins || []).includes(userId)
 }
 
+function isInactive(userId, members) {
+    if (!members || members.size === 0) return false
+    const member = members.get(userId)
+    return !member || member.deleted
+}
+
+function personLabel(person, members) {
+    const known = members && members.get(person.userId)
+    const name = person.name || (known && known.name) || person.userId
+    const bits = [name + (isInactive(person.userId, members) ? ' (désactivé)' : '')]
+    if (person.date) bits.push(formatDay(person.date))
+    return bits.join(' · ').slice(0, 75)
+}
+
+function matchPeople(people, members, query) {
+    const needle = (query || '').trim().toLowerCase()
+    const filtered = people.filter(person => !needle || personLabel(person, members).toLowerCase().includes(needle))
+    filtered.sort((a, b) => {
+        const rank = person => isInactive(person.userId, members) ? 0 : 1
+        return rank(a) - rank(b) || personLabel(a, members).localeCompare(personLabel(b, members), 'fr')
+    })
+    return filtered.slice(0, 100).map(person => ({
+        text: plain(personLabel(person, members)),
+        value: person.userId
+    }))
+}
+
 function dateParts(stored) {
     if (!stored) return null
     if (typeof stored === 'string') {
@@ -357,20 +384,24 @@ class BirthdayManager {
 
             const birthdays = await this.loadBirthdays()
             const todayBirthdays = this.getTodayBirthdays(birthdays)
+            const members = await this.members()
+            const activeBirthdays = todayBirthdays.filter(birthday => !isInactive(birthday.id, members))
+            const skipped = todayBirthdays.length - activeBirthdays.length
 
-            if (todayBirthdays.length === 0) {
-                console.log('Aucun anniversaire aujourd\'hui')
+            if (skipped) console.log(skipped + ' anniversaire(s) ignoré(s), compte désactivé')
+            if (activeBirthdays.length === 0) {
+                console.log('Aucun anniversaire à poster')
                 return
             }
 
-            const message = await this.generateBirthdayMessage(todayBirthdays)
+            const message = await this.generateBirthdayMessage(activeBirthdays)
 
             await this.client.chat.postMessage({
                 channel: channelId,
                 text: message
             })
 
-            console.log(`Anniversaires envoyés pour ${todayBirthdays.length} personne(s)`)
+            console.log(`Anniversaires envoyés pour ${activeBirthdays.length} personne(s)`)
         } catch (error) {
             console.error('Erreur lors de la vérification des anniversaires:', error)
         }
@@ -378,9 +409,10 @@ class BirthdayManager {
 
     async homePayload(userId, today = dayjs()) {
         const store = await this.loadStore()
+        const members = await this.members()
         const lines = [...store.people]
             .sort((a, b) => nextOccurrence(a.date, today).valueOf() - nextOccurrence(b.date, today).valueOf() || a.userId.localeCompare(b.userId))
-            .map(person => '• ' + formatDay(person.date) + ' : <@' + person.userId + '>')
+            .map(person => '• ' + formatDay(person.date) + ' : ' + (isInactive(person.userId, members) ? (person.name || person.userId) + ' (désactivé)' : '<@' + person.userId + '>'))
 
         const blocks = [section(lines.length ? '*' + lines.length + ' anniversaire' + (lines.length > 1 ? 's' : '') + '*' : '*Anniversaires*')]
         if (store.broken) blocks.push(section('Le fichier des anniversaires est illisible.'))
@@ -423,30 +455,54 @@ class BirthdayManager {
             return
         }
 
+        if (actionId === 'anniv_admin_remove') {
+            await this.removeAdminFromModal(userId, body, client)
+            return
+        }
+
         const responseUrl = body.response_url || ''
+        const members = await this.members()
         const view = actionId === 'anniv_admins'
-            ? await this.adminsView(store, responseUrl)
-            : this.formView(actionId, responseUrl)
+            ? await this.adminsView(store, responseUrl, members)
+            : this.formView(actionId, responseUrl, store, members)
         await client.views.open({ trigger_id: body.trigger_id, view })
     }
 
-    formView(actionId, responseUrl, selectedUser, selectedDate) {
+    formView(actionId, responseUrl, store, members, selectedUserId, selectedDate) {
         const titles = { anniv_add: 'Ajouter', anniv_edit: 'Modifier', anniv_delete: 'Supprimer' }
         const submits = { anniv_add: 'Enregistrer', anniv_edit: 'Enregistrer', anniv_delete: 'Supprimer' }
-        const userElement = {
-            type: 'users_select',
-            action_id: actionId === 'anniv_edit' ? 'anniv_edit_user' : 'user',
-            placeholder: plain('Choisir quelqu’un')
+        let userElement
+        if (actionId === 'anniv_add') {
+            userElement = {
+                type: 'users_select',
+                action_id: 'user',
+                placeholder: plain('Choisir quelqu’un')
+            }
+            if (selectedUserId) userElement.initial_user = selectedUserId
+        } else {
+            userElement = {
+                type: 'external_select',
+                action_id: actionId === 'anniv_edit' ? 'anniv_edit_user' : 'anniv_delete_user',
+                placeholder: plain('Taper un nom'),
+                min_query_length: 0
+            }
+            if (selectedUserId) {
+                const person = (store && store.people.find(item => item.userId === selectedUserId)) || { userId: selectedUserId, name: selectedUserId, date: null }
+                userElement.initial_option = { text: plain(personLabel(person, members)), value: selectedUserId }
+            }
         }
-        if (selectedUser) userElement.initial_user = selectedUser
 
-        const blocks = [{
+        const blocks = []
+        if (actionId === 'anniv_delete') {
+            blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: 'Tape un nom. Les comptes désactivés sont en tête de liste.' }] })
+        }
+        blocks.push({
             type: 'input',
             block_id: 'user',
             label: plain('Personne'),
             element: userElement
-        }]
-        if (actionId === 'anniv_edit') blocks[0].dispatch_action = true
+        })
+        if (actionId === 'anniv_edit') blocks[blocks.length - 1].dispatch_action = true
 
         if (actionId !== 'anniv_delete') {
             const dateElement = { type: 'datepicker', action_id: 'date', placeholder: plain('Choisir une date') }
@@ -457,8 +513,6 @@ class BirthdayManager {
                 label: plain('Date de naissance'),
                 element: dateElement
             })
-        } else {
-            blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: 'La personne sera retirée de la liste.' }] })
         }
 
         return {
@@ -472,31 +526,39 @@ class BirthdayManager {
         }
     }
 
-    async adminsView(store, responseUrl) {
+    async adminsView(store, responseUrl, members) {
         const permanent = envAdminIds()
         const extras = store.admins.filter(id => !permanent.includes(id))
         const blocks = []
+        const adminLine = id => isInactive(id, members)
+            ? ((members.get(id) && members.get(id).name) || id) + ' (désactivé)'
+            : '<@' + id + '>'
 
         blocks.push(section(permanent.length
-            ? '*Permanents*\n' + permanent.map(id => '• <@' + id + '>').join('\n') + '\n_Définis dans ADMINS_USER_ID, non retirables ici._'
+            ? '*Permanents*\n' + permanent.map(id => '• ' + adminLine(id)).join('\n') + '\n_Définis dans ADMINS_USER_ID. Un compte désactivé se retire dans cette variable._'
             : '*Permanents*\nAucun. Renseigne ADMINS_USER_ID pour en garder au moins un.'))
 
         if (extras.length) {
-            const options = []
-            for (const id of extras) options.push({ text: plain(await this.labelFor(id)), value: id })
-            blocks.push(section('*Ajoutés depuis Slack*\n' + extras.map(id => '• <@' + id + '>').join('\n')))
-            blocks.push({
-                type: 'input',
-                block_id: 'remove_admin',
-                optional: true,
-                label: plain('Retirer'),
-                element: {
-                    type: 'static_select',
-                    action_id: 'remove_admin',
-                    placeholder: plain('Choisir un admin'),
-                    options
-                }
-            })
+            blocks.push(section('*Ajoutés depuis Slack*'))
+            for (const id of extras) {
+                blocks.push({
+                    type: 'section',
+                    block_id: 'admin_' + id,
+                    text: { type: 'mrkdwn', text: adminLine(id) },
+                    accessory: {
+                        type: 'button',
+                        text: plain('Retirer'),
+                        action_id: 'anniv_admin_remove',
+                        value: id,
+                        confirm: {
+                            title: plain('Retirer cet admin'),
+                            text: { type: 'mrkdwn', text: 'Il ne pourra plus modifier les anniversaires.' },
+                            confirm: plain('Retirer'),
+                            deny: plain('Annuler')
+                        }
+                    }
+                })
+            }
         } else {
             blocks.push(section('*Ajoutés depuis Slack*\nAucun.'))
         }
@@ -532,12 +594,101 @@ class BirthdayManager {
     }
 
     async prefillEditDate(body, client, store) {
-        const selected = body.actions && body.actions[0] && body.actions[0].selected_user
+        const action = body.actions && body.actions[0]
+        const selected = action && (action.selected_user || (action.selected_option && action.selected_option.value))
         const metadata = body.view && body.view.private_metadata
         const responseUrl = metadata ? (JSON.parse(metadata).response_url || '') : ''
         const person = store.people.find(item => item.userId === selected)
-        const view = this.formView('anniv_edit', responseUrl, selected, person ? pickerDate(person.date) : undefined)
+        const members = await this.members()
+        const view = this.formView('anniv_edit', responseUrl, store, members, selected, person ? pickerDate(person.date) : undefined)
         await client.views.update({ view_id: body.view.id, hash: body.view.hash, view })
+    }
+
+    async members() {
+        if (!this.client) return new Map()
+        if (this.memberCache && Date.now() - this.memberCacheAt < 5 * 60 * 1000) return this.memberCache
+        const map = new Map()
+        let cursor
+        try {
+            do {
+                const page = await this.client.users.list({ limit: 200, cursor })
+                for (const user of page.members || []) {
+                    map.set(user.id, {
+                        deleted: Boolean(user.deleted),
+                        name: (user.profile && (user.profile.real_name || user.profile.display_name)) || user.real_name || user.name || user.id
+                    })
+                }
+                cursor = page.response_metadata && page.response_metadata.next_cursor
+            } while (cursor)
+            this.memberCache = map
+            this.memberCacheAt = Date.now()
+        } catch (error) {
+            console.error('Liste des membres Slack indisponible:', error.message)
+            return this.memberCache || new Map()
+        }
+        return map
+    }
+
+    async personOptions(query) {
+        const store = await this.loadStore()
+        const members = await this.members()
+        return matchPeople(store.people, members, query)
+    }
+
+    async removeAdminFromModal(actorId, body, client) {
+        const target = body.actions && body.actions[0] && body.actions[0].value
+        const metadata = body.view && body.view.private_metadata
+        const responseUrl = metadata ? (JSON.parse(metadata).response_url || '') : ''
+        const error = await this.removeAdmin(actorId, target)
+        const store = await this.loadStore()
+        const members = await this.members()
+        if (body.view) {
+            await client.views.update({
+                view_id: body.view.id,
+                hash: body.view.hash,
+                view: await this.adminsView(store, responseUrl, members)
+            })
+        }
+        if (error && responseUrl) {
+            await fetch(responseUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ response_type: 'ephemeral', replace_original: false, text: error.remove_admin || error.add_admin })
+            })
+        } else if (responseUrl) {
+            const payload = await this.homePayload(actorId)
+            await fetch(responseUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ replace_original: true, text: payload.text, blocks: payload.blocks })
+            })
+        }
+    }
+
+    async removeAdmin(actorId, target) {
+        if (!target) return { remove_admin: 'Choisis un admin.' }
+        try {
+            await this.updateStore(store => {
+                if (!isAdmin(actorId, store)) throw new Error('admin')
+                if (envAdminIds().includes(target)) {
+                    const error = new Error('permanent')
+                    throw error
+                }
+                const remaining = envAdminIds().length + store.admins.filter(id => id !== target).length
+                if (remaining < 1) {
+                    const error = new Error('last')
+                    throw error
+                }
+                store.admins = store.admins.filter(id => id !== target)
+                return store
+            })
+        } catch (error) {
+            if (error.message === 'permanent') return { remove_admin: 'Cet admin est défini dans ADMINS_USER_ID.' }
+            if (error.message === 'last') return { remove_admin: 'Il doit rester au moins un admin.' }
+            if (error.message === 'admin') return { remove_admin: 'Réservé aux admins.' }
+            throw error
+        }
+        return null
     }
 
     async handleView({ ack, view, body }) {
@@ -659,7 +810,7 @@ class BirthdayManager {
     async changeAdmins(actorId, values) {
         const add = values.add_admin && values.add_admin.add_admin && values.add_admin.add_admin.selected_user
         const remove = values.remove_admin && values.remove_admin.remove_admin && values.remove_admin.remove_admin.selected_option && values.remove_admin.remove_admin.selected_option.value
-        if (!add && !remove) return { add_admin: 'Choisis quelqu’un à ajouter ou à retirer.' }
+        if (!add && !remove) return { add_admin: 'Choisis quelqu’un à ajouter.' }
 
         try {
             await this.updateStore(store => {
@@ -699,10 +850,16 @@ class BirthdayManager {
     }
 }
 
+function selectedFrom(element) {
+    if (!element) return null
+    if (element.selected_user) return element.selected_user
+    if (element.selected_option) return element.selected_option.value
+    return null
+}
+
 function selectedUser(values) {
-    return values.user && values.user.user && values.user.user.selected_user
-        || values.user && values.user.anniv_edit_user && values.user.anniv_edit_user.selected_user
-        || null
+    const block = values.user || {}
+    return selectedFrom(block.user) || selectedFrom(block.anniv_edit_user) || selectedFrom(block.anniv_delete_user)
 }
 
 function selectedDate(values) {
@@ -714,5 +871,7 @@ BirthdayManager.celebratesOn = celebratesOn
 BirthdayManager.nextOccurrence = nextOccurrence
 BirthdayManager.peopleFromCsv = peopleFromCsv
 BirthdayManager.isAdmin = isAdmin
+BirthdayManager.isInactive = isInactive
+BirthdayManager.matchPeople = matchPeople
 
 module.exports = BirthdayManager
