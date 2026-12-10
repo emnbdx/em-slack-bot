@@ -655,7 +655,10 @@ class BirthdayManager {
         return {
             type: 'modal',
             callback_id: actionId,
-            private_metadata: JSON.stringify({ response_url: responseUrl }),
+            private_metadata: JSON.stringify({
+                response_url: responseUrl,
+                ...(actionId !== 'anniv_delete' && selectedDate ? { date: selectedDate } : {})
+            }),
             title: plain(titles[actionId]),
             submit: plain(submits[actionId]),
             close: plain('Annuler'),
@@ -733,16 +736,15 @@ class BirthdayManager {
     async refreshPersonPicker(body, client, store) {
         const action = body.actions && body.actions[0]
         const query = action && typeof action.value === 'string' ? action.value : ''
-        const metadata = body.view && body.view.private_metadata
-        const responseUrl = metadata ? (JSON.parse(metadata).response_url || '') : ''
+        const metadata = viewMetadata(body.view && body.view.private_metadata)
         const values = (body.view && body.view.state && body.view.state.values) || {}
         const view = this.formView(
             body.view.callback_id,
-            responseUrl,
+            metadata.response_url || '',
             store,
             this.memberCache || new Map(),
             selectedUser(values),
-            selectedDate(values),
+            selectedDate(values) || metadata.date,
             query,
             selectedPartyPhoto(values)
         )
@@ -851,13 +853,15 @@ class BirthdayManager {
         }
 
         const values = view.state.values
+        const metadata = viewMetadata(view.private_metadata)
+        const date = selectedDate(values) || metadata.date || null
         let errors = null
 
         try {
             if (view.callback_id === 'anniv_add') {
-                errors = await this.addPerson(userId, selectedUser(values), selectedDate(values), selectedPartyPhoto(values))
+                errors = await this.addPerson(userId, selectedUser(values), date, selectedPartyPhoto(values))
             } else if (view.callback_id === 'anniv_edit') {
-                errors = await this.editPerson(userId, selectedUser(values), selectedDate(values), selectedPartyPhoto(values))
+                errors = await this.editPerson(userId, selectedUser(values), date, selectedPartyPhoto(values))
             } else if (view.callback_id === 'anniv_delete') {
                 errors = await this.deletePerson(userId, selectedUser(values))
             } else if (view.callback_id === 'anniv_admins') {
@@ -874,7 +878,6 @@ class BirthdayManager {
         }
 
         await ack()
-        const metadata = view.private_metadata ? JSON.parse(view.private_metadata) : {}
         if (metadata.response_url) {
             try {
                 const payload = await this.homePayload(userId)
@@ -1021,6 +1024,19 @@ function selectedUser(values) {
 function selectedPartyPhoto(values) {
     const selected = values.party_photo && values.party_photo.party_photo && values.party_photo.party_photo.selected_options
     return Array.isArray(selected) && selected.some(option => option.value === 'on')
+}
+
+function viewMetadata(raw) {
+    if (!raw) return {}
+    try {
+        const parsed = JSON.parse(raw)
+        return {
+            response_url: parsed.response_url || '',
+            date: parsed.date && isoDate(parsed.date)
+        }
+    } catch (error) {
+        return {}
+    }
 }
 
 function selectedDate(values) {
