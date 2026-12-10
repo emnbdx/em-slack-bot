@@ -63,7 +63,7 @@ app.command("/anniv", async ({ command, ack, respond }) => {
     }
 });
 
-for (const actionId of ["anniv_add", "anniv_edit", "anniv_delete", "anniv_admins", "anniv_edit_user", "anniv_admin_remove"]) {
+for (const actionId of ["anniv_add", "anniv_edit", "anniv_delete", "anniv_admins", "anniv_edit_user", "anniv_person_filter", "anniv_admin_remove"]) {
     app.action(actionId, async ({ body, ack, client }) => {
         await ack()
         try {
@@ -77,18 +77,6 @@ for (const actionId of ["anniv_add", "anniv_edit", "anniv_delete", "anniv_admins
 for (const callbackId of ["anniv_add", "anniv_edit", "anniv_delete", "anniv_admins"]) {
     app.view(callbackId, async (ctx) => {
         await birthdayManager.handleView(ctx)
-    })
-}
-
-for (const actionId of ["anniv_edit_user", "anniv_delete_user"]) {
-    app.options(actionId, async ({ body, ack }) => {
-        try {
-            const options = await birthdayManager.personOptions(body.value || '')
-            await ack({ options })
-        } catch (e) {
-            console.error("Erreur recherche anniversaire:", e)
-            await ack({ options: [] })
-        }
     })
 }
 

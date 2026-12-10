@@ -155,20 +155,43 @@ function personLabel(person, members) {
     const name = person.name || (known && known.name) || person.userId
     const bits = [name + (isInactive(person.userId, members) ? ' (désactivé)' : '')]
     if (person.date) bits.push(formatDay(person.date))
-    return bits.join(' · ').slice(0, 75)
+    return bits.join(' · ')
+}
+
+function fold(text) {
+    return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+}
+
+function optionText(person, members) {
+    const text = personLabel(person, members).replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim()
+    const clipped = Array.from(text || person.userId).slice(0, 75).join('').replace(/[\uD800-\uDBFF]$/, '')
+    return clipped || String(person.userId).slice(0, 75)
 }
 
 function matchPeople(people, members, query) {
-    const needle = (query || '').trim().toLowerCase()
-    const filtered = people.filter(person => !needle || personLabel(person, members).toLowerCase().includes(needle))
+    const needle = fold(query || '')
+    const filtered = people.filter(person => {
+        if (!needle) return true
+        const known = members && members.get(person.userId)
+        const haystack = fold([person.name, known && known.name, person.userId, personLabel(person, members)].filter(Boolean).join(' '))
+        return haystack.includes(needle)
+    })
     filtered.sort((a, b) => {
         const rank = person => isInactive(person.userId, members) ? 0 : 1
-        return rank(a) - rank(b) || personLabel(a, members).localeCompare(personLabel(b, members), 'fr')
+        return rank(a) - rank(b) || optionText(a, members).localeCompare(optionText(b, members), 'fr')
     })
-    return filtered.slice(0, 100).map(person => ({
-        text: plain(personLabel(person, members)),
-        value: person.userId
-    }))
+    const seen = new Set()
+    const options = []
+    for (const person of filtered) {
+        if (seen.has(person.userId)) continue
+        seen.add(person.userId)
+        options.push({
+            text: { type: 'plain_text', text: optionText(person, members) },
+            value: person.userId
+        })
+        if (options.length === 100) break
+    }
+    return options
 }
 
 function dateParts(stored) {
@@ -455,6 +478,11 @@ class BirthdayManager {
             return
         }
 
+        if (actionId === 'anniv_person_filter') {
+            await this.refreshPersonPicker(body, client, store)
+            return
+        }
+
         if (actionId === 'anniv_admin_remove') {
             await this.removeAdminFromModal(userId, body, client)
             return
@@ -468,7 +496,7 @@ class BirthdayManager {
         await client.views.open({ trigger_id: body.trigger_id, view })
     }
 
-    formView(actionId, responseUrl, store, members, selectedUserId, selectedDate) {
+    formView(actionId, responseUrl, store, members, selectedUserId, selectedDate, query) {
         const titles = { anniv_add: 'Ajouter', anniv_edit: 'Modifier', anniv_delete: 'Supprimer' }
         const submits = { anniv_add: 'Enregistrer', anniv_edit: 'Enregistrer', anniv_delete: 'Supprimer' }
         let userElement
@@ -480,21 +508,38 @@ class BirthdayManager {
             }
             if (selectedUserId) userElement.initial_user = selectedUserId
         } else {
+            const options = matchPeople((store && store.people) || [], members, query || '')
+            const choices = options.length
+                ? options
+                : [{ text: { type: 'plain_text', text: 'Aucun résultat' }, value: '_' }]
             userElement = {
-                type: 'external_select',
+                type: 'static_select',
                 action_id: actionId === 'anniv_edit' ? 'anniv_edit_user' : 'anniv_delete_user',
-                placeholder: plain('Taper un nom'),
-                min_query_length: 0
+                placeholder: plain('Choisir'),
+                options: choices
             }
-            if (selectedUserId) {
-                const person = (store && store.people.find(item => item.userId === selectedUserId)) || { userId: selectedUserId, name: selectedUserId, date: null }
-                userElement.initial_option = { text: plain(personLabel(person, members)), value: selectedUserId }
-            }
+            const current = choices.find(option => option.value === selectedUserId)
+            if (current) userElement.initial_option = current
         }
 
         const blocks = []
-        if (actionId === 'anniv_delete') {
-            blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: 'Tape un nom. Les comptes désactivés sont en tête de liste.' }] })
+        if (actionId !== 'anniv_add') {
+            const filter = {
+                type: 'plain_text_input',
+                action_id: 'anniv_person_filter',
+                placeholder: plain('Nom, puis Entrée'),
+                dispatch_action_config: { trigger_actions_on: ['on_enter_pressed'] }
+            }
+            if (query) filter.initial_value = String(query).slice(0, 150)
+            blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: '100 personnes maximum. Pour les autres, écris un nom dans Filtrer et appuie sur Entrée. Les comptes désactivés sont en tête.' }] })
+            blocks.push({
+                type: 'input',
+                block_id: 'filter',
+                optional: true,
+                dispatch_action: true,
+                label: plain('Filtrer'),
+                element: filter
+            })
         }
         blocks.push({
             type: 'input',
@@ -593,14 +638,33 @@ class BirthdayManager {
         }
     }
 
+    async refreshPersonPicker(body, client, store) {
+        const action = body.actions && body.actions[0]
+        const query = action && typeof action.value === 'string' ? action.value : ''
+        const metadata = body.view && body.view.private_metadata
+        const responseUrl = metadata ? (JSON.parse(metadata).response_url || '') : ''
+        const values = (body.view && body.view.state && body.view.state.values) || {}
+        const view = this.formView(
+            body.view.callback_id,
+            responseUrl,
+            store,
+            this.memberCache || new Map(),
+            selectedUser(values),
+            selectedDate(values),
+            query
+        )
+        await client.views.update({ view_id: body.view.id, hash: body.view.hash, view })
+    }
+
     async prefillEditDate(body, client, store) {
         const action = body.actions && body.actions[0]
         const selected = action && (action.selected_user || (action.selected_option && action.selected_option.value))
         const metadata = body.view && body.view.private_metadata
         const responseUrl = metadata ? (JSON.parse(metadata).response_url || '') : ''
+        const values = (body.view && body.view.state && body.view.state.values) || {}
+        const query = (values.filter && values.filter.anniv_person_filter && values.filter.anniv_person_filter.value) || ''
         const person = store.people.find(item => item.userId === selected)
-        const members = await this.members()
-        const view = this.formView('anniv_edit', responseUrl, store, members, selected, person ? pickerDate(person.date) : undefined)
+        const view = this.formView('anniv_edit', responseUrl, store, this.memberCache || new Map(), selected, person ? pickerDate(person.date) : undefined, query)
         await client.views.update({ view_id: body.view.id, hash: body.view.hash, view })
     }
 
@@ -627,12 +691,6 @@ class BirthdayManager {
             return this.memberCache || new Map()
         }
         return map
-    }
-
-    async personOptions(query) {
-        const store = await this.loadStore()
-        const members = await this.members()
-        return matchPeople(store.people, members, query)
     }
 
     async removeAdminFromModal(actorId, body, client) {
@@ -859,7 +917,8 @@ function selectedFrom(element) {
 
 function selectedUser(values) {
     const block = values.user || {}
-    return selectedFrom(block.user) || selectedFrom(block.anniv_edit_user) || selectedFrom(block.anniv_delete_user)
+    const userId = selectedFrom(block.user) || selectedFrom(block.anniv_edit_user) || selectedFrom(block.anniv_delete_user)
+    return userId && userId !== '_' ? userId : null
 }
 
 function selectedDate(values) {
