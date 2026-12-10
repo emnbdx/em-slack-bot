@@ -16,17 +16,12 @@ function envAdminIds() {
     return (process.env.ADMINS_USER_ID || '').split(',').map(id => id.trim()).filter(Boolean)
 }
 
-function storePath() {
-    const mount = (process.env.CC_FS_BUCKET || '').split(':')[0]
-    if (mount.startsWith('/')) return path.join(mount, 'birthdays.json')
-    return path.join(__dirname, 'data', 'birthdays.json')
+function dataDir() {
+    return path.join(__dirname, 'data')
 }
 
-function csvPaths() {
-    const paths = [path.join(__dirname, 'data', 'birthday.csv')]
-    const mount = (process.env.CC_FS_BUCKET || '').split(':')[0]
-    if (mount.startsWith('/')) paths.push(path.join(mount, 'birthday.csv'))
-    return paths
+function storePath() {
+    return path.join(dataDir(), 'birthdays.json')
 }
 
 function parseCsv(text) {
@@ -247,18 +242,17 @@ class BirthdayManager {
             }
         }
 
-        for (const csvFile of csvPaths()) {
-            try {
-                const text = await fs.readFile(csvFile, 'utf8')
-                const imported = peopleFromCsv(text)
-                const store = { admins: [], people: imported.people }
-                if (imported.skipped) console.log(imported.skipped + ' date(s) illisible(s), personne conservée sans date')
-                await this.saveStore(store)
-                console.log(store.people.length + ' anniversaire(s) importé(s) depuis ' + csvFile)
-                return store
-            } catch (error) {
-                if (error.code !== 'ENOENT') console.error('Erreur de lecture ' + csvFile + ':', error.message)
-            }
+        const csvFile = path.join(dataDir(), 'birthday.csv')
+        try {
+            const text = await fs.readFile(csvFile, 'utf8')
+            const imported = peopleFromCsv(text)
+            const store = { admins: [], people: imported.people }
+            if (imported.skipped) console.log(imported.skipped + ' date(s) illisible(s), personne conservée sans date')
+            await this.saveStore(store)
+            console.log(store.people.length + ' anniversaire(s) importé(s)')
+            return store
+        } catch (error) {
+            if (error.code !== 'ENOENT') console.error('Import des anniversaires impossible:', error.message)
         }
 
         return emptyStore()
